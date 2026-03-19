@@ -1,5 +1,6 @@
 import { metaMorphoAbi } from "@morpho-org/uikit/assets/abis/meta-morpho";
 import { metaMorphoFactoryAbi } from "@morpho-org/uikit/assets/abis/meta-morpho-factory";
+import { vaultV2FactoryAbi } from "@morpho-org/uikit/assets/abis/vault-v2-factory";
 import { Avatar, AvatarFallback, AvatarImage } from "@morpho-org/uikit/components/shadcn/avatar";
 import { Card, CardContent } from "@morpho-org/uikit/components/shadcn/card";
 import { Progress } from "@morpho-org/uikit/components/shadcn/progress";
@@ -28,6 +29,14 @@ import { CtaCard } from "@/components/cta-card";
 import { EarnSheetContent } from "@/components/earn-sheet-content";
 import { RequestChart } from "@/components/request-chart";
 
+export type VaultVersion = "v1" | "v2";
+
+type DiscoveredVault = {
+  address: Address;
+  asset: Address;
+  version: VaultVersion;
+};
+
 function TokenTableCell({ address, symbol, imageSrc }: Token) {
   return (
     <div className="flex items-center gap-2">
@@ -50,15 +59,16 @@ export function EarnSubPage() {
   const urlSearchParams = new URLSearchParams(window.location.search);
   const isDev = urlSearchParams.has("dev");
 
-  const [factory, factoryV1_1] = useMemo(
+  const [factory, factoryV1_1, factoryV2] = useMemo(
     () => [
       getContractDeploymentInfo(chainId, "MetaMorphoFactory"),
       getContractDeploymentInfo(chainId, "MetaMorphoV1_1Factory"),
+      getContractDeploymentInfo(chainId, "VaultV2Factory"),
     ],
     [chainId],
   );
 
-  // MARK: Fetch `MetaMorphoFactory.CreateMetaMorpho` on all factory versions so that we have all deployments
+  // MARK: Fetch `MetaMorphoFactory.CreateMetaMorpho` on all factory versions so that we have all v1 deployments
   const {
     logs: { all: createMetaMorphoEvents },
     isFetching: isFetchingCreateMetaMorphoEvents,
@@ -75,14 +85,49 @@ export function EarnSubPage() {
     query: { enabled: chainId !== undefined },
   });
 
-  // MARK: multicall user's `balanceOf` for every vault
+  // MARK: Fetch `VaultV2Factory.CreateVaultV2` for v2 vault deployments
+  const {
+    logs: { all: createVaultV2Events },
+    isFetching: isFetchingCreateVaultV2Events,
+    fractionFetched: ffCreateVaultV2Events,
+  } = useContractEvents({
+    chainId,
+    abi: vaultV2FactoryAbi,
+    address: factoryV2 ? [factoryV2.address] : [],
+    fromBlock: factoryV2?.fromBlock,
+    reverseChronologicalOrder: true,
+    eventName: "CreateVaultV2",
+    strict: true,
+    query: { enabled: chainId !== undefined && factoryV2 !== undefined },
+  });
+
+  // MARK: Merge v1 and v2 discovered vaults into a unified list
+  const allDiscoveredVaults: DiscoveredVault[] = useMemo(
+    () => [
+      ...createMetaMorphoEvents.map((ev) => ({
+        address: ev.args.metaMorpho,
+        asset: ev.args.asset,
+        version: "v1" as const,
+      })),
+      ...createVaultV2Events.map((ev) => ({
+        address: ev.args.newVaultV2,
+        asset: ev.args.asset,
+        version: "v2" as const,
+      })),
+    ],
+    [createMetaMorphoEvents, createVaultV2Events],
+  );
+
+  const isFetchingEvents = isFetchingCreateMetaMorphoEvents || isFetchingCreateVaultV2Events;
+
+  // MARK: multicall user's `balanceOf` for every vault (ERC20, works on both v1 and v2)
   const { data: userShares, isFetching: isFetchingUserShares } = useReadContracts({
-    contracts: createMetaMorphoEvents.map(
-      (ev) =>
+    contracts: allDiscoveredVaults.map(
+      (vault) =>
         ({
           chainId,
           abi: erc20Abi,
-          address: ev.args.metaMorpho,
+          address: vault.address,
           functionName: "balanceOf",
           args: [userAddress ?? "0x"],
         }) as const,
@@ -97,18 +142,18 @@ export function EarnSubPage() {
         chainId !== undefined &&
         userAddress !== undefined &&
         // Wait to fetch so we don't get rate-limited.
-        !isFetchingCreateMetaMorphoEvents,
+        !isFetchingEvents,
     },
   });
 
   // MARK: Organize data fetched thus far
   const [vaultsPreamble, assets] = useMemo(() => {
-    const args = createMetaMorphoEvents
-      .map((ev, idx) => ({ ...ev.args, userShares: userShares?.[idx] ?? 0n }))
-      .filter((ev) => ev.userShares > 0n);
+    const args = allDiscoveredVaults
+      .map((vault, idx) => ({ ...vault, userShares: userShares?.[idx] ?? 0n }))
+      .filter((v) => v.userShares > 0n);
     const unique = Array.from(new Set(args.map((x) => x.asset)));
     return [args, unique];
-  }, [createMetaMorphoEvents, userShares]);
+  }, [allDiscoveredVaults, userShares]);
 
   // MARK: Fetch metadata for every ERC20 asset
   const { data: assetsInfo, isFetching: isFetchingAssetsInfo } = useReadContracts({
@@ -122,44 +167,77 @@ export function EarnSubPage() {
     query: { staleTime: Infinity, gcTime: Infinity },
   });
 
-  // MARK: Fetch metadata for every MetaMorpho vault
+  // MARK: Fetch metadata for every vault (v1: 7 fields, v2: 5 fields)
   const { data: vaultsInfo, isFetching: isFetchingVaultsInfo } = useReadContracts({
     contracts: vaultsPreamble
-      .map((args) => [
-        { chainId, address: args.metaMorpho, abi: metaMorphoAbi, functionName: "owner" } as const,
-        { chainId, address: args.metaMorpho, abi: metaMorphoAbi, functionName: "curator" } as const,
-        { chainId, address: args.metaMorpho, abi: metaMorphoAbi, functionName: "guardian" } as const,
-        { chainId, address: args.metaMorpho, abi: metaMorphoAbi, functionName: "timelock" } as const,
-        { chainId, address: args.metaMorpho, abi: metaMorphoAbi, functionName: "name" } as const,
-        { chainId, address: args.metaMorpho, abi: metaMorphoAbi, functionName: "totalAssets" } as const,
-        { chainId, address: args.metaMorpho, abi: metaMorphoAbi, functionName: "totalSupply" } as const,
-      ])
+      .map((v) => {
+        if (v.version === "v1") {
+          return [
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "owner" } as const,
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "curator" } as const,
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "guardian" } as const,
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "timelock" } as const,
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "name" } as const,
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "totalAssets" } as const,
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "totalSupply" } as const,
+          ];
+        } else {
+          // V2 vaults: no guardian(), no simple timelock()
+          return [
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "owner" } as const,
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "curator" } as const,
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "name" } as const,
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "totalAssets" } as const,
+            { chainId, address: v.address, abi: metaMorphoAbi, functionName: "totalSupply" } as const,
+          ];
+        }
+      })
       .flat(),
     allowFailure: false,
     query: { staleTime: 10 * 60 * 1000, gcTime: Infinity, placeholderData: keepPreviousData },
   });
 
   const vaults = useMemo(() => {
-    const arr = vaultsPreamble.map((preamble, idx) => {
+    let offset = 0;
+    const arr = vaultsPreamble.map((preamble) => {
       const assetIdx = assets.indexOf(preamble.asset);
       const symbol = assetIdx > -1 ? (assetsInfo?.[assetIdx * 2 + 0].result as string) : undefined;
       const decimals = assetIdx > -1 ? (assetsInfo?.[assetIdx * 2 + 1].result as number) : undefined;
-      const chunkIdx = idx * 7;
+
+      let info;
+      if (vaultsInfo) {
+        if (preamble.version === "v1") {
+          info = {
+            owner: vaultsInfo[offset + 0] as Address,
+            curator: vaultsInfo[offset + 1] as Address,
+            guardian: vaultsInfo[offset + 2] as Address,
+            timelock: vaultsInfo[offset + 3] as bigint,
+            name: vaultsInfo[offset + 4] as string,
+            totalAssets: vaultsInfo[offset + 5] as bigint,
+            totalSupply: vaultsInfo[offset + 6] as bigint,
+            userShares: preamble.userShares,
+          };
+          offset += 7;
+        } else {
+          info = {
+            owner: vaultsInfo[offset + 0] as Address,
+            curator: vaultsInfo[offset + 1] as Address,
+            guardian: undefined as Address | undefined,
+            timelock: undefined as bigint | undefined,
+            name: vaultsInfo[offset + 2] as string,
+            totalAssets: vaultsInfo[offset + 3] as bigint,
+            totalSupply: vaultsInfo[offset + 4] as bigint,
+            userShares: preamble.userShares,
+          };
+          offset += 5;
+        }
+      }
+
       return {
-        address: preamble.metaMorpho,
-        imageSrc: blo(preamble.metaMorpho),
-        info: vaultsInfo
-          ? {
-              owner: vaultsInfo[chunkIdx + 0] as Address,
-              curator: vaultsInfo[chunkIdx + 1] as Address,
-              guardian: vaultsInfo[chunkIdx + 2] as Address,
-              timelock: vaultsInfo[chunkIdx + 3] as bigint,
-              name: vaultsInfo[chunkIdx + 4] as string,
-              totalAssets: vaultsInfo[chunkIdx + 5] as bigint,
-              totalSupply: vaultsInfo[chunkIdx + 6] as bigint,
-              userShares: preamble.userShares,
-            }
-          : undefined,
+        address: preamble.address,
+        version: preamble.version,
+        imageSrc: blo(preamble.address),
+        info,
         asset: {
           address: preamble.asset,
           imageSrc: getTokenSymbolURI(symbol),
@@ -178,8 +256,10 @@ export function EarnSubPage() {
     return arr;
   }, [vaultsPreamble, assets, assetsInfo, vaultsInfo]);
 
-  let totalProgress = isFetchingCreateMetaMorphoEvents
-    ? ffCreateMetaMorphoEvents
+  const ffEvents = factoryV2 ? Math.min(ffCreateMetaMorphoEvents, ffCreateVaultV2Events) : ffCreateMetaMorphoEvents;
+
+  let totalProgress = isFetchingEvents
+    ? ffEvents
     : isFetchingUserShares
       ? 1
       : isFetchingAssetsInfo
@@ -194,12 +274,12 @@ export function EarnSubPage() {
       <CardContent className="flex h-full flex-col gap-2 p-6 text-xs font-light">
         <div className="flex justify-between">
           <span>Indexing vaults</span>
-          {(ffCreateMetaMorphoEvents * 100).toFixed(2)}%
+          {(ffEvents * 100).toFixed(2)}%
         </div>
         <Progress
           progressColor="bg-secondary-foreground"
           finalColor="bg-green-400"
-          value={ffCreateMetaMorphoEvents * 100}
+          value={ffEvents * 100}
           className="bg-secondary"
         />
         <div className="flex justify-between">
@@ -262,7 +342,13 @@ export function EarnSubPage() {
                   <SheetTrigger asChild>
                     <TableRow className="bg-primary">
                       <TableCell className="rounded-l-lg p-5">
-                        <TokenTableCell address={vault.address} symbol={vault.info?.name} imageSrc={vault.imageSrc} />
+                        <TokenTableCell
+                          address={vault.address}
+                          symbol={
+                            vault.info?.name ? `${vault.info.name}${vault.version === "v2" ? " (V2)" : ""}` : undefined
+                          }
+                          imageSrc={vault.imageSrc}
+                        />
                       </TableCell>
                       <TableCell>
                         <TokenTableCell {...vault.asset} />
@@ -291,11 +377,15 @@ export function EarnSubPage() {
                       </TableCell>
                       <TableCell>{vault.info?.owner ? abbreviateAddress(vault.info.owner) : "－"}</TableCell>
                       <TableCell className="rounded-r-lg">
-                        {vault.info ? humanizeDuration(Number(vault.info.timelock) * 1000) : "－"}
+                        {vault.info?.timelock !== undefined
+                          ? humanizeDuration(Number(vault.info.timelock) * 1000)
+                          : vault.version === "v2"
+                            ? "Per-selector"
+                            : "－"}
                       </TableCell>
                     </TableRow>
                   </SheetTrigger>
-                  <EarnSheetContent vaultAddress={vault.address} asset={vault.asset} />
+                  <EarnSheetContent vaultAddress={vault.address} asset={vault.asset} version={vault.version} />
                 </Sheet>
               ))}
             </TableBody>

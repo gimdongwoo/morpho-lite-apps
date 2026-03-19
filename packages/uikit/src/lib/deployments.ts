@@ -29,9 +29,9 @@ import {
 
 import * as customChains from "@/lib/chains";
 
-type MorphoContractName = "Morpho" | "MetaMorphoFactory" | "MetaMorphoV1_1Factory";
+type MorphoContractName = "Morpho" | "MetaMorphoFactory" | "MetaMorphoV1_1Factory" | "VaultV2Factory";
 
-type OptionalContracts = "MetaMorphoFactory";
+type OptionalContracts = "MetaMorphoFactory" | "VaultV2Factory";
 type RequiredContracts = Exclude<MorphoContractName, OptionalContracts>;
 type DeploymentDetails = { address: Address; fromBlock: bigint };
 export type Deployments = {
@@ -47,6 +47,7 @@ export const DEPLOYMENTS: Deployments = {
     Morpho: { address: "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb", fromBlock: 18883124n },
     MetaMorphoFactory: { address: "0xA9c3D3a366466Fa809d1Ae982Fb2c46E5fC41101", fromBlock: 18925584n },
     MetaMorphoV1_1Factory: { address: "0x1897A8997241C1cD4bD0698647e4EB7213535c24", fromBlock: 21439510n },
+    VaultV2Factory: { address: "0xA1D94F746dEfa1928926b84fB2596c06926C0405", fromBlock: 23375073n },
   },
   [base.id]: {
     Morpho: { address: "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb", fromBlock: 13977148n },

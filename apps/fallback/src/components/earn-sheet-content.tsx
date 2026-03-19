@@ -15,8 +15,10 @@ import { keepPreviousData } from "@tanstack/react-query";
 import { CircleArrowLeft } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Toaster } from "sonner";
-import { Address, erc4626Abi, extractChain, parseUnits } from "viem";
+import { Address, erc20Abi, erc4626Abi, extractChain, parseUnits } from "viem";
 import { useAccount, useChainId, useChains, useReadContracts } from "wagmi";
+
+import { VaultVersion } from "@/app/dashboard/earn-subpage";
 
 enum Actions {
   Deposit = "Deposit",
@@ -28,7 +30,15 @@ const STYLE_INPUT_WRAPPER =
   "bg-primary hover:bg-secondary flex flex-col gap-4 rounded-2xl p-4 transition-colors duration-200 ease-in-out";
 const STYLE_INPUT_HEADER = "text-secondary-foreground flex items-center justify-between text-xs font-light";
 
-export function EarnSheetContent({ vaultAddress, asset }: { vaultAddress: Address; asset: Token }) {
+export function EarnSheetContent({
+  vaultAddress,
+  asset,
+  version,
+}: {
+  vaultAddress: Address;
+  asset: Token;
+  version: VaultVersion;
+}) {
   const chainId = useChainId();
   const chains = useChains();
   const chain = extractChain({ chains, id: chainId });
@@ -37,29 +47,54 @@ export function EarnSheetContent({ vaultAddress, asset }: { vaultAddress: Addres
   const [selectedTab, setSelectedTab] = useState(Actions.Withdraw);
   const [textInputValue, setTextInputValue] = useState("");
 
-  const { data: maxes, refetch: refetchMaxes } = useReadContracts({
+  // V1: use maxWithdraw/maxRedeem (they return actual values)
+  const { data: v1Maxes, refetch: refetchV1Maxes } = useReadContracts({
     contracts: [
       { address: vaultAddress, abi: erc4626Abi, functionName: "maxWithdraw", args: [userAddress ?? "0x"] },
       { address: vaultAddress, abi: erc4626Abi, functionName: "maxRedeem", args: [userAddress ?? "0x"] },
     ],
     allowFailure: false,
-    query: { enabled: !!userAddress, staleTime: 1 * 60 * 1000, placeholderData: keepPreviousData },
+    query: { enabled: !!userAddress && version === "v1", staleTime: 1 * 60 * 1000, placeholderData: keepPreviousData },
   });
+
+  // V2: use balanceOf + previewRedeem (maxWithdraw always returns 0 on V2)
+  const { data: v2Balance, refetch: refetchV2Balance } = useReadContracts({
+    contracts: [{ address: vaultAddress, abi: erc20Abi, functionName: "balanceOf", args: [userAddress ?? "0x"] }],
+    allowFailure: false,
+    query: { enabled: !!userAddress && version === "v2", staleTime: 1 * 60 * 1000, placeholderData: keepPreviousData },
+  });
+
+  const v2Shares = v2Balance?.[0];
+
+  const { data: v2Preview } = useReadContracts({
+    contracts: [{ address: vaultAddress, abi: erc4626Abi, functionName: "previewRedeem", args: [v2Shares ?? 0n] }],
+    allowFailure: false,
+    query: {
+      enabled: version === "v2" && v2Shares !== undefined && v2Shares > 0n,
+      staleTime: 1 * 60 * 1000,
+      placeholderData: keepPreviousData,
+    },
+  });
+
+  // Unified accessors for position value and max shares
+  const positionValue = version === "v1" ? v1Maxes?.[0] : v2Preview?.[0];
+  const maxShares = version === "v1" ? v1Maxes?.[1] : v2Shares;
+  const refetchPosition = version === "v1" ? refetchV1Maxes : refetchV2Balance;
 
   const { inputValue, withdrawTxnConfig } = useMemo(() => {
     const inputValue = asset.decimals !== undefined ? parseUnits(textInputValue, asset.decimals) : undefined;
     const isReadyForConfig = userAddress !== undefined && inputValue !== undefined;
-    const isMaxed = inputValue === maxes?.[0];
+    const isMaxed = inputValue === positionValue;
 
     return {
       inputValue,
       withdrawTxnConfig: isReadyForConfig
-        ? isMaxed
+        ? isMaxed && maxShares
           ? ({
               address: vaultAddress,
               abi: erc4626Abi,
               functionName: "redeem",
-              args: [maxes![1], userAddress, userAddress],
+              args: [maxShares, userAddress, userAddress],
             } as const)
           : ({
               address: vaultAddress,
@@ -69,7 +104,7 @@ export function EarnSheetContent({ vaultAddress, asset }: { vaultAddress: Addres
             } as const)
         : undefined,
     };
-  }, [vaultAddress, userAddress, asset, textInputValue, maxes]);
+  }, [vaultAddress, userAddress, asset, textInputValue, positionValue, maxShares]);
 
   return (
     <SheetContent className="z-[9999] gap-3 overflow-y-scroll dark:bg-neutral-900">
@@ -95,7 +130,9 @@ export function EarnSheetContent({ vaultAddress, asset }: { vaultAddress: Addres
           <img className="rounded-full" height={16} width={16} src={asset.imageSrc} />
         </div>
         <p className="text-lg font-medium">
-          {maxes !== undefined && asset.decimals !== undefined ? formatBalance(maxes[0], asset.decimals, 5) : "－"}
+          {positionValue !== undefined && asset.decimals !== undefined
+            ? formatBalance(positionValue, asset.decimals, 5)
+            : "－"}
         </p>
       </div>
       <Tabs
@@ -139,7 +176,7 @@ export function EarnSheetContent({ vaultAddress, asset }: { vaultAddress: Addres
             <TokenAmountInput
               decimals={asset.decimals}
               value={textInputValue}
-              maxValue={maxes?.[0]}
+              maxValue={positionValue}
               onChange={setTextInputValue}
             />
           </div>
@@ -148,7 +185,7 @@ export function EarnSheetContent({ vaultAddress, asset }: { vaultAddress: Addres
             disabled={!inputValue}
             onTxnReceipt={() => {
               setTextInputValue("");
-              void refetchMaxes();
+              void refetchPosition();
             }}
           >
             Withdraw
